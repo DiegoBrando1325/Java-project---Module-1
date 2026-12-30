@@ -7,3 +7,323 @@ https://youtu.be/DYmdM24JeiM?si=hrGHj6BlCIZ8YcCk
 https://youtu.be/OMrKjwcWfng?si=uVOW6Kl7jqA43w60
 https://youtu.be/KGKg_JjIGGQ?si=CZ9GLqK09hCQGFlc
 https://youtu.be/kRpahwRFWZA?si=XQ2mR2fdpaW-mtvx
+
+Notas:
+4. Snowflake
+Snowflake is a cloud data warehouse: a database built for analysis, run for you on AWS, Azure or GCP. Its key idea is that storage and compute are separate, so each one grows and is billed on its own.
+The three layers
+Storage: keeps tables as compressed files organized by column.
+Compute: virtual warehouses, which are groups of machines that run queries. The name is confusing: a warehouse stores nothing.
+Cloud services: the brain. It handles login, permissions, query optimization and metadata (data about the data).
+MedCart uses one warehouse for loading and another for dashboards. Both read the same tables, so a heavy load never slows the dashboards.
+Core concepts
+Concept
+Simple definition
+MedCart example
+Micro-partition
+A small automatic file, 50 to 500 MB before compression, with the minimum and maximum of each column
+One file holds orders from Dec 1 to Dec 2
+Pruning
+Skipping files that cannot contain the answer
+A query for Dec 1 reads 4 files out of 9,000
+Clustering key
+A column used to keep related rows together
+Cluster a multi-terabyte orders by order_date
+Result cache
+The same query on unchanged data returns the saved answer for 24 hours, without a warehouse
+Ten managers open the same dashboard
+Warehouse cache
+Data recently read stays on the warehouse’s local disk, and is lost when it suspends
+The second query on December is faster
+Stage
+A place where files wait before loading
+orders_2026-12-24.parquet in cloud storage
+COPY INTO
+Loads files from a stage in bulk
+The nightly load
+Snowpipe
+Loads files automatically as they arrive
+Orders appear minutes after the file lands
+VARIANT and FLATTEN
+A column type for JSON, and the function that turns a list into rows
+One order with 3 items becomes 3 rows
+Time Travel
+Query or restore old data: 1 day by default, up to 90 on Enterprise edition
+Recover a table deleted by mistake with UNDROP
+Fail-safe
+7 more days that only Snowflake support can recover
+Last resort, not a backup plan
+Zero-copy clone
+An instant copy that uses no extra storage until something changes
+Clone production to test a change safely
+Stream
+A list of the changes made to a table
+Which orders changed since the last run
+Task
+A scheduled SQL statement
+Every 15 minutes, merge the changes in the stream
+Dynamic table
+A table defined by a query that Snowflake keeps up to date
+daily_sales, at most 1 hour old
+RBAC
+Role-based access control: permissions go to roles, roles go to people
+ANALYST reads gold tables only
+Masking policy
+Hides values depending on the role
+Support sees a***@mail.com
+Data sharing
+Another account reads your data without a copy
+A supplier sees its own product sales
+
+Table types: permanent tables have Time Travel and Fail-safe. Transient tables have no Fail-safe and cost less, which suits staging data. Temporary tables disappear when the session ends.
+How to do it in the web interface
+Snowflake’s web interface is called Snowsight. Menu names change from time to time, so look for the closest one.
+Create a warehouse: Compute » Warehouses » + Warehouse. Choose X-Small and set auto-suspend to 60 seconds.
+Create a database and tables: Catalog » Database Explorer, then create the database, schema and table.
+Upload a file: Ingestion » Add Data » Load data into a Table. Choose the file, table and format, then review the columns.
+Write SQL: Projects » Workspaces » + Add new » SQL File. Select the role and warehouse before running.
+Create a role and grant access: Governance & security » Users & roles » Roles » + Role. Then open the object in Database Explorer and use + Privilege.
+Check scheduled tasks: Transformation » Tasks shows each run and its errors.
+Investigate a slow query: Monitoring » Query History, select the query, then open Query Profile.
+Steps follow the Snowflake documentation for Workspaces, warehouses, loading, roles and tasks.
+Build the MedCart load in SQL
+CREATE WAREHOUSE load_wh WAREHOUSE_SIZE = 'XSMALL' AUTO_SUSPEND = 60 AUTO_RESUME = TRUE;
+
+COPY INTO bronze.orders
+FROM @raw_stage/orders/
+FILE_FORMAT = (TYPE = PARQUET)
+MATCH_BY_COLUMN_NAME = CASE_INSENSITIVE;
+
+CREATE STREAM bronze.orders_changes ON TABLE bronze.orders;
+
+-- One JSON order becomes one row per item
+SELECT raw:order_id::NUMBER AS order_id, i.value:product_id::NUMBER AS product_id
+FROM bronze.orders_json, LATERAL FLATTEN(input => raw:items) i;
+Optimize: read the Query Profile first
+What you see
+What it means
+What to do
+Partitions scanned is close to partitions total
+No pruning
+Filter on the date column directly; consider a clustering key on very large tables
+Bytes spilled to local or remote storage
+The warehouse ran out of memory
+Select fewer columns, split the query, or use a larger warehouse
+A join returns far more rows than it received
+Join fan-out
+Fix the join key or aggregate first
+Queries wait in a queue
+Too many users at once
+Use a multi-cluster warehouse (scale out)
+One heavy query is slow, with no waiting
+Not enough power
+Use a larger warehouse (scale up)
+
+Remember: scale up for one heavy query, scale out for many users.
+Good practices
+Separate warehouses by workload, and start small. Each size up doubles the cost per hour.
+Turn on auto-suspend and a resource monitor, which stops spending at a limit.
+Billing is per second with a 60-second minimum each time a warehouse starts, so avoid constant tiny jobs.
+Never use ACCOUNTADMIN for daily work. Grant to roles, not to users.
+Add clustering keys only to multi-terabyte tables. Automatic reclustering costs credits.
+Model answer. “A dashboard query was slow. I would open the Query Profile. If it scanned nearly all partitions, I would check the filter, because a function on the date column blocks pruning. If it spilled to remote storage, I would reduce the data before resizing the warehouse.”
+Just recognize the names: Search Optimization Service, Snowpark, Iceberg tables, Query Acceleration Service.
+
+
+
+10. Owning your application
+Ownership has two halves: knowing the whole system and deciding and acting on it. STAR stories only prove the second half. The first half means you can explain how a request or a record travels, where it can fail and how a change reaches production.
+How an application works: the request lifecycle
+Ana taps “Place order” in the MedCart app. The app (the client) and the program that answers it (the server, or backend) talk through an API, a fixed set of operations one program offers to another.
+The request that travels:
+POST /orders
+Authorization: Bearer eyJhbGciOi...
+Content-Type: application/json
+
+{ "customer_id": 7, "items": [ { "product_id": 55, "quantity": 2 } ] }
+It has a method (what to do), a path (on what), headers (extra information, such as identity) and a body (the data, in JSON).
+Client sends the request as JSON text over HTTPS.
+Authentication: is the token valid? If not, the answer is 401.
+Controller receives it and converts the JSON into an object the code can use. This is deserialization, and the object is called a DTO (data transfer object).
+Validation: is every field present and correct? A quantity of -2 returns 400.
+Service applies the business rules: may Ana buy this, is there stock, what is the total? No stock returns 409.
+Repository turns the request into SQL and talks to the database.
+Database saves the order and its items in one transaction.
+The way back: database row → object → response DTO → JSON (serialization) → the client shows “Order confirmed” with status 201.
+
+The layers, and why they exist
+This structure is called layered architecture. Each layer has one job and only talks to the next one.
+Layer
+Its only job
+It must not
+Controller (presentation)
+Receive requests, return responses
+Contain business rules
+Service (business)
+Apply the rules
+Know about HTTP or SQL
+Repository (data access)
+Read and write data
+Decide anything
+Database
+Store data and protect its integrity
+Be called directly by the client
+
+The benefit is safe change. MedCart can move from PostgreSQL to another database by editing the repository only, and can test the rules without a database.
+Status codes
+The first digit tells you who has to act: 2xx worked, 4xx the client must fix the request, 5xx the server failed.
+Code
+Meaning
+MedCart example
+200 OK
+Worked
+Show my orders
+201 Created
+Something new was created
+Order placed
+400 Bad Request
+The request is wrong
+Quantity is “two”
+401 Unauthorized
+We do not know who you are
+Expired token
+403 Forbidden
+We know you, but you may not do this
+Ana opens another customer’s order
+404 Not Found
+It does not exist
+Order 999999
+409 Conflict
+It clashes with the current state
+No stock left
+429 Too Many Requests
+You exceeded the limit
+A program calls 1,000 times a minute
+500 Internal Server Error
+A bug or unexpected failure
+The code crashed
+503 Service Unavailable
+Overloaded or in maintenance
+Database down
+
+This matters in pipelines too. Retry 429 and 5xx, because they may pass. Do not retry 400 or 403, because the request will still be wrong.
+HTTP methods
+Method
+Action
+Safe to repeat?
+GET
+Read
+Yes
+POST
+Create
+No: it may create two orders
+PUT
+Replace completely
+Yes
+PATCH
+Change part
+Depends
+DELETE
+Remove
+Yes
+
+To make POST safe, the client sends an idempotency key, a unique id. If it arrives twice, the server returns the first result.
+Types of structure
+Structure
+Definition
+Choose it when
+Monolith
+One program, deployed as one unit
+Small team, new product
+Layered
+Code divided by responsibility, often inside a monolith
+Almost always a good start
+Microservices
+Small programs, each with its own data
+Many teams must release independently
+Event-driven
+Services react to published events
+Several systems need the same news
+Client-server
+One side asks, the other answers
+The base of all web apps
+
+The same idea in your pipeline
+A data pipeline has the same shape, so you can explain yours with the same confidence.
+Web application
+Data pipeline
+Client request
+File arrives from the mainframe
+Authentication
+SFTP keys, service accounts
+JSON to DTO
+Fixed-width .dat to typed columns
+Validation, 400
+Control record or schema check fails
+Service rules
+Informatica mappings
+Repository and database
+Load into Snowflake
+Response 201
+Row counts match, success notice
+Error 500 and logs
+Failed Control-M job and session log
+
+What an owner can answer
+Write your own answer to each question for your TCS pipeline. The examples show the expected depth.
+Area
+Interviewer asks
+Example of an owner’s answer
+Purpose
+Who uses it, and what breaks without it?
+“Finance closes the month with it. If it is late, closing is late.”
+Flow
+Walk me from source to user
+The eight steps above, for your system
+Volume and timing
+How much data, how long, what deadline?
+“4 million rows, 50 minutes, due at 6 a.m.”
+Design
+Why was it built this way?
+“Batch, because the source delivers one file a day.”
+Weakness
+What would you change?
+“Validation happens after the load; I would move it before.”
+Failure
+What fails most, and how do you know?
+“Late files. An alert fires after 15 minutes.”
+Recovery
+How do you rerun safely?
+“We replace the partition, so reruns create no duplicates.”
+Release
+How does your change reach production?
+“Branch, review, tests, approval, deploy, check, rollback plan.”
+Security
+Who can read it, and where are the passwords?
+“Three roles. Secrets are in a vault, not in code.”
+Cost
+What does it cost, and what did you reduce?
+“I reduced the warehouse size after checking the profile.”
+
+Examples of ownership to find in your own work
+You noticed a problem before anyone reported it.
+You found the root cause, not only the quick fix, and stopped it from happening again.
+You chose between two options and can explain what you gave up.
+You changed something with risk and had a rollback plan.
+You removed something: code, cost, manual steps or unused jobs.
+You wrote the document or alert that the team now depends on.
+You said no to a request, or negotiated its scope, with a reason.
+You made a mistake, told people early and fixed it.
+Three of your experiences already fit: the ingestion redesign in 5 weeks, retiring 85% of the application, and the traceability reports nobody asked for. For each, add the decision you made, one alternative you rejected and how you verified the result.
+Turn an escalation into ownership
+Paylocity’s feedback was that your answers leaned on escalating. Escalating is not wrong; arriving without a diagnosis is.
+Sounds like passing it on
+Sounds like an owner
+“I reported it to the mainframe team.”
+“I compared the control record with the row count and proved the file was cut. I sent them the evidence, held the later jobs, and reran when the new file came.”
+“My lead decided to use MERGE.”
+“I compared reload and MERGE, recommended MERGE because only 2% of rows change, and my lead approved it.”
+“We fixed the error.”
+“I found the cause, changed the check, and it has not come back since.”
+
+The pattern is evidence → options → recommendation → action → prevention. Use only facts that really happened to you.
